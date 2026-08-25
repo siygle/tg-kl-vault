@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::config::StockConfig;
 use crate::db::bookmarks::now_unix;
@@ -30,8 +30,10 @@ use super::symbol::{self, Board, Market, Parsed, Symbol};
 /// top of this; interactive calls just want low latency.
 const SOURCE_MIN_INTERVAL: Duration = Duration::from_millis(300);
 /// Bounded retries (stale-claim recovery) live in the ledger; here we cap the
-/// escalating 429 cooldown ladder at 60 minutes.
-const COOLDOWN_LADDER_MINS: [u64; 3] = [15, 30, 60];
+/// escalating 429 cooldown ladder. Deliberately short at the front: for a
+/// personal bot, one transient 429 must not make `/stock` dead for 15 minutes,
+/// so the first cooldown is 60s and only *repeated* 429s escalate.
+const COOLDOWN_LADDER_SECS: [u64; 3] = [60, 300, 900];
 
 /// Which market(s) a listing covers. Wire form `"a"|"tw"|"us"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,9 +192,15 @@ impl<S: StockSource> StockService<S> {
             Err(err) => match classify_source_error(err) {
                 SourceError::RateLimited => {
                     let n = self.consecutive_429.fetch_add(1, Ordering::Relaxed) as usize;
-                    let mins = COOLDOWN_LADDER_MINS[n.min(COOLDOWN_LADDER_MINS.len() - 1)];
+                    let secs = COOLDOWN_LADDER_SECS[n.min(COOLDOWN_LADDER_SECS.len() - 1)];
                     *self.cooldown_until.lock().unwrap() =
-                        Some(Instant::now() + Duration::from_secs(mins * 60));
+                        Some(Instant::now() + Duration::from_secs(secs));
+                    warn!(
+                        source = self.source.name(),
+                        cooldown_secs = secs,
+                        consecutive = n + 1,
+                        "stock source rate-limited (429); cooling down"
+                    );
                 }
                 SourceError::Http(401 | 403) => {
                     let was_disabled = self.disabled.swap(true, Ordering::Relaxed);

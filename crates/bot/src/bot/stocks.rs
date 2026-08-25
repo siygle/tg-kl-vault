@@ -186,6 +186,10 @@ pub async fn handle_stock(
             let text = if matches!(err, crate::stock::SourceError::NotFound) {
                 lang.stk_unknown_symbol()
             } else {
+                // Log the concrete source error (429 vs 403 vs unreachable) —
+                // this path was previously silent, so upstream trouble was
+                // invisible in the logs.
+                warn!(query = %payload, error = ?err, "stock resolve failed (data source)");
                 lang.stk_upstream()
             };
             bot.send_message(msg.chat.id, text).await?;
