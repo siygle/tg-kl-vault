@@ -101,7 +101,8 @@ late_threshold_minutes   = 30         # a report later than this is flagged "del
 tw_probe_symbol          = "2330.TW"  # probed every pass so market state never needs a watchlist
 us_probe_symbol          = "AAPL"
 yahoo_endpoint           = "https://query1.finance.yahoo.com"
-twse_endpoint            = "https://openapi.twse.com.tw/v1"
+twse_endpoint            = "https://openapi.twse.com.tw/v1"   # all-symbols dump (openapi host)
+twse_history_endpoint    = "https://www.twse.com.tw"          # per-symbol STOCK_DAY history (www host)
 tpex_endpoint            = "https://www.tpex.org.tw/openapi/v1"
 
 # AI commentary reuses the [bookmark.ai.mcp] bridge above — no separate

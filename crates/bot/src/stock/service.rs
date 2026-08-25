@@ -225,11 +225,10 @@ impl<S: StockSource> StockService<S> {
                 if self.cached_meta(&sym.canonical).await.is_some() {
                     return Ok(sym);
                 }
-                match self.guarded_series(&sym).await {
-                    Ok(series) => {
-                        let _ = self.cache_series(&sym, &series).await;
-                        Ok(sym)
-                    }
+                // `refresh` prefers the official TW source (Yahoo IP-blocks many
+                // hosts) and falls back to Yahoo; for US it is Yahoo directly.
+                match self.refresh(&sym).await {
+                    Ok(()) => Ok(sym),
                     Err(err) => Err(classify_source_error(&err)),
                 }
             }
@@ -245,7 +244,17 @@ impl<S: StockSource> StockService<S> {
                 return Ok(cand);
             }
         }
-        // Probe .TW (expect exchange TAI) then .TWO (expect TWO). A 404 means
+        // Official all-symbols dump decides the board (keyless, not IP-blocked),
+        // so a bare TW code resolves even when Yahoo is throttling us.
+        if let Some(fb) = &self.tw_fallback {
+            if let Ok(Some(board)) = fb.classify_local(local_code).await {
+                let cand = tw_candidate(local_code, board);
+                let _ = self.refresh(&cand).await; // warm the cache best-effort
+                return Ok(cand);
+            }
+        }
+        // Yahoo two-stage probe as a fallback. Probe .TW (expect TAI) then .TWO
+        // (expect TWO). A 404 means
         // "not this board", so continue; any other error is a real upstream
         // problem and must not be misreported as "symbol not found".
         for (board, want_exchange) in [(Board::Twse, "TAI"), (Board::Tpex, "TWO")] {
@@ -276,10 +285,31 @@ impl<S: StockSource> StockService<S> {
         meta.is_some_and(|m| now - m.fetched_at < self.config.cache_ttl_seconds as i64)
     }
 
-    /// Refreshes one symbol from the primary source and writes it to the cache.
+    /// Refreshes one symbol from the best available source and caches it.
     pub(crate) async fn refresh(&self, sym: &Symbol) -> anyhow::Result<()> {
-        let series = self.guarded_series(sym).await?;
+        let series = self.fetch_series(sym).await?;
         self.cache_series(sym, &series).await
+    }
+
+    /// Fetches a series, preferring the official TW source for Taiwan symbols
+    /// (Yahoo IP-blocks many hosts) and falling back to Yahoo. TPEx has no
+    /// official history endpoint, so it falls straight through to Yahoo.
+    async fn fetch_series(&self, sym: &Symbol) -> anyhow::Result<Series> {
+        if sym.market == Market::Tw {
+            if let Some(fb) = &self.tw_fallback {
+                match fb.history(sym, self.history_months(), now_unix()).await {
+                    Ok(series) => return Ok(series),
+                    Err(err) => {
+                        warn!(symbol = %sym.canonical, error = %err, "tw official history unavailable; trying yahoo");
+                    }
+                }
+            }
+        }
+        self.guarded_series(sym).await
+    }
+
+    fn history_months(&self) -> u32 {
+        (u32::from(self.config.history_days) / 30 + 1).clamp(2, 12)
     }
 
     /// Sanitizes and persists a fetched series' bars + meta. Non-sane bars
@@ -369,7 +399,7 @@ impl<S: StockSource> StockService<S> {
     /// Fetches the probe/symbol's current session clock, caching the series as a
     /// side effect. Used by the worker to classify the market state each pass.
     pub async fn fetch_session_meta(&self, sym: &Symbol) -> anyhow::Result<SessionMeta> {
-        let series = self.guarded_series(sym).await?;
+        let series = self.fetch_series(sym).await?;
         let meta = series.session_meta();
         self.cache_series(sym, &series).await?;
         Ok(meta)
